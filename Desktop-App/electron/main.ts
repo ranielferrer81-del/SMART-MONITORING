@@ -275,8 +275,12 @@ function getWatchdogCrashLogPath(): string {
   return path.join(app.getPath('userData'), 'watchdog-restarts.json');
 }
 
-function getWatchdogPidPath(): string {
-  return path.join(app.getPath('userData'), 'watchdog.pid');
+function getWatchdogConfigPath(): string {
+  return path.join(app.getPath('userData'), 'watchdog-config.json');
+}
+
+function getWatchdogLogPath(): string {
+  return path.join(app.getPath('userData'), 'watchdog.log');
 }
 
 function getWatchdogScriptPath(): string {
@@ -308,7 +312,7 @@ function writeStaffExitFlag(): void {
   }
 }
 
-// Launch one detached Windows watchdog that reopens the app ~3s after a crash or End Task
+// Launch the watchdog via explorer.exe (-LaunchDetached) so Task Manager End Task cannot kill it
 function startAutoReopenWatchdog(): void {
   if (!shouldEnableWatchdog) return;
 
@@ -319,7 +323,25 @@ function startAutoReopenWatchdog(): void {
   }
 
   try {
-    const child = spawn(
+    const configPath = getWatchdogConfigPath();
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          targetPid: process.pid,
+          exePath: process.execPath,
+          flagFile: getStaffExitFlagPath(),
+          crashLogFile: getWatchdogCrashLogPath(),
+          logFile: getWatchdogLogPath(),
+        },
+        null,
+        2
+      ),
+      'utf-8'
+    );
+
+    const launcher = spawn(
       'powershell.exe',
       [
         '-NoProfile',
@@ -330,14 +352,9 @@ function startAutoReopenWatchdog(): void {
         'Bypass',
         '-File',
         scriptPath,
-        '-TargetPid',
-        String(process.pid),
-        '-ExePath',
-        process.execPath,
-        '-FlagFile',
-        getStaffExitFlagPath(),
-        '-CrashLogFile',
-        getWatchdogCrashLogPath(),
+        '-LaunchDetached',
+        '-ConfigFile',
+        configPath,
       ],
       {
         detached: true,
@@ -346,15 +363,8 @@ function startAutoReopenWatchdog(): void {
       }
     );
 
-    if (child.pid) {
-      try {
-        fs.writeFileSync(getWatchdogPidPath(), String(child.pid), 'utf-8');
-      } catch {
-        // Non-fatal
-      }
-    }
-    child.unref();
-    console.log(`🛡️ Auto-reopen watchdog started (PID ${child.pid ?? 'unknown'})`);
+    launcher.unref();
+    console.log(`🛡️ Auto-reopen watchdog launcher started for PID ${process.pid}`);
   } catch (err) {
     console.error('❌ Failed to start auto-reopen watchdog:', err);
   }
