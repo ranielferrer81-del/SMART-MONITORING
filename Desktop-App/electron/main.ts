@@ -283,6 +283,10 @@ function getWatchdogLogPath(): string {
   return path.join(app.getPath('userData'), 'watchdog.log');
 }
 
+function getWatchdogLauncherVbsPath(): string {
+  return path.join(app.getPath('userData'), 'watchdog-launch.vbs');
+}
+
 function getWatchdogScriptPath(): string {
   return app.isPackaged
     ? path.join(process.resourcesPath, 'watchdog.ps1')
@@ -312,7 +316,8 @@ function writeStaffExitFlag(): void {
   }
 }
 
-// Launch the watchdog via explorer.exe (-LaunchDetached) so Task Manager End Task cannot kill it
+// Start the watchdog through Windows Task Scheduler (user-level schtasks, no Admin needed)
+// so Task Manager "End Task" on SMART Monitoring cannot kill the watchdog process.
 function startAutoReopenWatchdog(): void {
   if (!shouldEnableWatchdog) return;
 
@@ -324,7 +329,9 @@ function startAutoReopenWatchdog(): void {
 
   try {
     const configPath = getWatchdogConfigPath();
+    const vbsPath = getWatchdogLauncherVbsPath();
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
+
     fs.writeFileSync(
       configPath,
       JSON.stringify(
@@ -341,30 +348,39 @@ function startAutoReopenWatchdog(): void {
       'utf-8'
     );
 
-    const launcher = spawn(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-WindowStyle',
-        'Hidden',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        scriptPath,
-        '-LaunchDetached',
-        '-ConfigFile',
-        configPath,
-      ],
-      {
-        detached: true,
+    // Hidden VBScript wrapper prevents any console window flash when Task Scheduler runs it
+    const esc = (p: string) => p.replace(/"/g, '""');
+    const vbsContent = [
+      'Set shell = CreateObject("WScript.Shell")',
+      `shell.Run "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""${esc(scriptPath)}"" -ConfigFile ""${esc(configPath)}""", 0, False`,
+    ].join('\r\n');
+    fs.writeFileSync(vbsPath, `${vbsContent}\r\n`, 'utf-8');
+
+    const taskName = 'SMART-Monitoring-Watchdog';
+    let launchedViaScheduler = false;
+
+    try {
+      execFileSync(
+        'schtasks.exe',
+        ['/Create', '/TN', taskName, '/TR', `wscript.exe "${vbsPath}"`, '/SC', 'ONCE', '/ST', '23:59', '/F'],
+        { windowsHide: true, timeout: 8000 }
+      );
+      execFileSync('schtasks.exe', ['/Run', '/TN', taskName], { windowsHide: true, timeout: 8000 });
+      launchedViaScheduler = true;
+      console.log(`🛡️ Auto-reopen watchdog started via Task Scheduler for PID ${process.pid}`);
+    } catch (schedErr) {
+      console.warn('⚠️ Task Scheduler launch unavailable, falling back to wscript:', schedErr);
+    }
+
+    if (!launchedViaScheduler) {
+      // Fallback: run hidden wscript directly (without detached: true so PowerShell initializes cleanly)
+      const fallback = spawn('wscript.exe', [vbsPath], {
         stdio: 'ignore',
         windowsHide: true,
-      }
-    );
-
-    launcher.unref();
-    console.log(`🛡️ Auto-reopen watchdog launcher started for PID ${process.pid}`);
+      });
+      fallback.unref();
+      console.log(`🛡️ Auto-reopen watchdog started via wscript fallback for PID ${process.pid}`);
+    }
   } catch (err) {
     console.error('❌ Failed to start auto-reopen watchdog:', err);
   }

@@ -1,41 +1,20 @@
 ﻿<#
   SMART Monitoring — Built-in Auto-Reopen Watchdog
-  - With -LaunchDetached: spawns itself under explorer.exe (via Shell.Application) so Task Manager
-    "End Task" on SMART Monitoring cannot kill the watchdog, and the relaunched GUI opens in the
-    user's interactive desktop session.
-  - Otherwise: monitors targetPid from ConfigFile and relaunches SMART Monitoring.exe after a crash
-    or Task Manager End Task, while respecting staff-exit.flag and a crash-loop circuit breaker.
+  Launched via Windows Task Scheduler (user-level schtasks) + hidden wscript wrapper so:
+    1. Task Manager "End Task" on SMART Monitoring cannot kill this watchdog.
+    2. Relaunched SMART Monitoring.exe opens visibly in the user's interactive desktop session.
+    3. Staff "Exit App" (staff-exit.flag) and a crash-loop breaker stop relaunches safely.
 #>
 param(
     [Parameter(Mandatory = $true)]
     [string]$ConfigFile,
 
-    [switch]$LaunchDetached,
     [int]$CheckIntervalSec = 2,
     [int]$MaxRestartsPerMinute = 5
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
 
-# Mode 1: Hand off to explorer.exe so the real watchdog lives outside Electron's Task Manager group
-if ($LaunchDetached) {
-    try {
-        $shell = New-Object -ComObject Shell.Application
-        $scriptPath = $PSCommandPath
-        $argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $scriptPath + '" -ConfigFile "' + $ConfigFile + '"'
-        $shell.ShellExecute('powershell.exe', $argLine, '', 'open', 0)
-    } catch {
-        # Fallback if Shell.Application is unavailable
-        Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
-            '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
-            '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
-            '-ConfigFile', $ConfigFile
-        )
-    }
-    exit 0
-}
-
-# Mode 2: Real detached watchdog — read JSON config written by main.ts
 if (-not (Test-Path -LiteralPath $ConfigFile)) {
     exit 0
 }
@@ -64,16 +43,22 @@ if ($TargetPid -le 0 -or -not $ExePath) {
     exit 0
 }
 
-Write-WatchdogLog "Watchdog started (PID=$PID) monitoring TargetPid=$TargetPid"
+# Respect staff-exit.flag immediately if present before starting
+if ($FlagFile -and (Test-Path -LiteralPath $FlagFile)) {
+    Write-WatchdogLog "Staff exit flag present at startup — exiting cleanly"
+    exit 0
+}
+
+Write-WatchdogLog "Watchdog started (PID=$PID, Session=$((Get-Process -Id $PID).SessionId)) monitoring TargetPid=$TargetPid"
 
 # Wait while the target Electron main process is still alive
 while ($true) {
     if ($FlagFile -and (Test-Path -LiteralPath $FlagFile)) {
-        Write-WatchdogLog "Staff exit flag detected while running — watchdog exiting cleanly"
+        Write-WatchdogLog "Staff exit flag detected — watchdog exiting cleanly"
         exit 0
     }
 
-    # Exit if a newer app instance already wrote a newer targetPid to config
+    # Exit if a newer app launch wrote a different targetPid
     try {
         $latestCfg = Get-Content -LiteralPath $ConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json
         if ([int]$latestCfg.targetPid -ne $TargetPid) {
@@ -149,7 +134,8 @@ if ($CrashLogFile) {
     } catch {}
 }
 
-# Relaunch the Desktop App in the user's interactive session (single-instance lock prevents duplicates)
+# Relaunch the Desktop App in its install folder inside the user's interactive session
 Write-WatchdogLog "TargetPid=$TargetPid ended unexpectedly — relaunching $ExePath"
-Start-Process -FilePath $ExePath
+$workDir = Split-Path -Parent $ExePath
+Start-Process -FilePath $ExePath -WorkingDirectory $workDir
 exit 0
