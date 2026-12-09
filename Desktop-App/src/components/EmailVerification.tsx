@@ -1,3 +1,14 @@
+/**
+ * 6-digit email OTP verification screen (Step 2 of the student desktop authentication flow).
+ *
+ * Role in the system:
+ * - Rendered by `App.tsx` when `screen === 'email-verification'` after `/api/validate-email` succeeds.
+ * - Lets the student submit the 6-digit one-time code sent to their email (or a server-supplied
+ *   fallback code when SMTP/Brevo mail delivery is unavailable), and supports rate-limited resending
+ *   with a 60-second cooldown timer.
+ * - On successful verification via `verifyEmailCode()`, passes the authenticated `LoginResult`
+ *   session back to `App.tsx` to advance to `student-credential`.
+ */
 import { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Mail, Loader2, X, RefreshCw } from 'lucide-react';
@@ -16,6 +27,10 @@ type EmailVerificationProps = {
   >;
 };
 
+/**
+ * Renders the OTP verification form inside `LockScreenShell`, managing delivery-state messaging,
+ * fallback code display, resend cooldown, and code submission.
+ */
 export default function EmailVerification({
   email,
   loginDelivery,
@@ -37,10 +52,12 @@ export default function EmailVerification({
   const [emailSent, setEmailSent] = useState<boolean | null>(null);
   const [resendStatus, setResendStatus] = useState<{ sent: boolean; message: string } | null>(null);
 
+  /** Pre-warms the backend on mount so the OTP verification call responds quickly. */
   useEffect(() => {
     void warmupBackend();
   }, []);
 
+  /** Decrements the 60-second resend cooldown timer once per second until it reaches 0. */
   // Countdown timer for resend
   useEffect(() => {
     if (countdown > 0) {
@@ -49,6 +66,16 @@ export default function EmailVerification({
     }
   }, [countdown]);
 
+  /**
+   * Reconciles email delivery status and any 6-digit fallback/dev code whenever `loginDelivery` updates.
+   *
+   * How it works:
+   * 1. Checks in-memory `loginDelivery.verificationCode` first (preferred because it survives React
+   *    Strict Mode remounts without relying on `localStorage`).
+   * 2. Falls back to `localStorage` keys (`dev_verification_code` / `email_sent_status`) if present.
+   * 3. Displays valid 6-digit backup codes as a visual hint without auto-filling the input, and
+   *    suppresses alarming mail-failure notices unless delivery actually failed without a backup code.
+   */
   // Fallback code: prefer parent props (survives React Strict Mode); then localStorage legacy.
   useEffect(() => {
     const propCode = loginDelivery?.verificationCode?.trim();
@@ -103,6 +130,11 @@ export default function EmailVerification({
     }
   }, [loginDelivery]);
 
+  /**
+   * Submits the entered 6-digit OTP to `verifyEmailCode()` (`/api/verify-verification-code`).
+   * Calls `onSuccess(session)` to advance to the student credential screen, or marks
+   * `verificationFailed` and displays the backend error on failure.
+   */
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsLoading(true);
@@ -121,6 +153,16 @@ export default function EmailVerification({
     }
   };
 
+  /**
+   * Requests a new OTP email (blocked while the 60s `countdown` is active).
+   *
+   * How it works:
+   * - Delegates to the parent `onResend` callback (or falls back directly to `resendVerificationCode`).
+   * - If email delivery succeeds, clears any old fallback code and shows a confirmation banner.
+   * - If email delivery fails but the server returns a 6-digit fallback code, auto-fills and displays
+   *   that code and persists it to `localStorage` so the student can still complete sign-in.
+   * - Starts a 60-second cooldown after each completed request.
+   */
   const handleResend = async () => {
     if (countdown > 0) return;
 
@@ -244,6 +286,7 @@ export default function EmailVerification({
               <p className="text-sm sm:text-base text-green-200/75 mt-1">
                 Please check your inbox and spam folder.
               </p>
+              {/* Hidden so only the user's email inbox can see the OTP code
               {devCode && /^\d{6}$/.test(devCode) && (
                 <p className="text-sm sm:text-base text-amber-100/90 mt-3">
                   If nothing arrives: use this one-time code —{' '}
@@ -251,7 +294,9 @@ export default function EmailVerification({
                   sent to your email.
                 </p>
               )}
+              */}
             </>
+          /* Hidden so fallback OTP code is not displayed on screen
           ) : devCode ? (
             <>
               <p className="text-base sm:text-lg text-green-200/90 mt-2">
@@ -265,6 +310,7 @@ export default function EmailVerification({
                 signing in.
               </p>
             </>
+          */
           ) : emailSent === false ? (
             <>
               {verificationFailed ? (
