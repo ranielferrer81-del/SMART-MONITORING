@@ -3,13 +3,30 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
+/**
+ * SubjectController
+ *
+ * Role in Smart Monitoring System:
+ * Manages academic subjects, student class enrollments, manual attendance logging/editing,
+ * student attendance history, and recurring weekly subject schedules. Accessible to both
+ * teachers (scoped to their own assigned subjects) and administrators (unrestricted access).
+ */
 class SubjectController extends Controller
 {
+    /**
+     * Fetch a subject and verify the caller is allowed to access or modify it.
+     *
+     * HOW IT WORKS:
+     * Looks up the subject by ID (404 if missing). If the authenticated user is a teacher,
+     * verifies `subjects.teacher_user_id` matches their user ID (403 otherwise). Admins
+     * automatically pass ownership checks.
+     */
     private function assertSubjectAccess(int $subjectId, object $auth)
     {
         $subject = DB::table('subjects')->where('id', $subjectId)->first();
@@ -22,6 +39,14 @@ class SubjectController extends Controller
         return $subject;
     }
 
+    /**
+     * Retrieve all active weekly schedule slots for a subject.
+     *
+     * HOW IT WORKS:
+     * Checks whether the `subject_schedules` table exists (returning an empty collection
+     * if migrations haven't created it yet), then queries active rows ordered by
+     * `day_of_week` (0=Sun..6=Sat) and `start_time`.
+     */
     private function getSubjectSchedules(int $subjectId)
     {
         if (! Schema::hasTable('subject_schedules')) {
@@ -36,6 +61,10 @@ class SubjectController extends Controller
             ->get();
     }
 
+    /**
+     * Role guard ensuring the authenticated user is either a teacher or an admin.
+     * Aborts immediately with HTTP 403 JSON if not authorized.
+     */
     protected function ensureTeacherOrAdmin()
     {
         $authUser = Auth::user();
@@ -46,6 +75,14 @@ class SubjectController extends Controller
         return $authUser;
     }
 
+    /**
+     * List subjects visible to the authenticated teacher or administrator.
+     *
+     * HOW IT WORKS:
+     * Joins `subjects` with `users` to include `teacher_name`. Teachers only receive subjects
+     * assigned to their own user ID; admins receive all subjects. Supports optional filtering
+     * by `?course=BSIT|BSCS|BSEMC`, ordered newest first.
+     */
     public function index(Request $request)
     {
         $auth = $this->ensureTeacherOrAdmin();
@@ -75,6 +112,18 @@ class SubjectController extends Controller
         return response()->json(['ok' => true, 'data' => $subjects]);
     }
 
+    /**
+     * Create a new subject/class section.
+     *
+     * HOW IT WORKS:
+     * 1. Validates code, name, course (BSIT/BSCS/BSEMC), section, and optional teacher_user_id.
+     * 2. Attempts to drop any legacy `subjects_ai_auto_enroll` DB trigger so students are
+     *    enrolled explicitly rather than implicitly.
+     * 3. Assigns `teacher_user_id` from the request when an admin selects a verified teacher;
+     *    otherwise assigns the authenticated user.
+     * 4. Rejects exact duplicates (same code + name + course + section), inserts the row,
+     *    and returns HTTP 201 with the joined `teacher_name`.
+     */
     public function store(Request $request)
     {
         $auth = $this->ensureTeacherOrAdmin();
@@ -147,6 +196,15 @@ class SubjectController extends Controller
         return response()->json(['ok' => true, 'data' => $subject], 201);
     }
 
+    /**
+     * Show a subject's active class roster with per-student attendance summaries and schedules.
+     *
+     * HOW IT WORKS:
+     * 1. Enforces subject access via assertSubjectAccess().
+     * 2. Aggregates `attendance_logs` by student_id to compute present/late/absent counts.
+     * 3. Loads active enrolled students joined with `users` and `student_profiles` (sorted A–Z),
+     *    attaches each student's `attendance_summary`, and returns the roster alongside active schedules.
+     */
     public function show(int $id)
     {
         $auth = $this->ensureTeacherOrAdmin();
@@ -166,7 +224,7 @@ class SubjectController extends Controller
             ->keyBy('student_id');
 
         // Get enrolled students for this subject
-        $enrolledStudents = DB::table('subject_enrollments as se')
+        $rawStudents = DB::table('subject_enrollments as se')
             ->join('users as u', 'u.id', '=', 'se.student_id')
             ->leftJoin('student_profiles as sp', 'sp.user_id', '=', 'u.id')
             ->select(
@@ -184,18 +242,78 @@ class SubjectController extends Controller
             ->where('se.subject_id', $id)
             ->where('se.status', 'active')
             ->orderBy('u.full_name', 'asc')
-            ->get()
-            ->map(function ($row) use ($attendance) {
+            ->get();
+
+        // Load each student's latest PC login session for today (matches Students Time-In / Out logic)
+        $todayPcSessions = collect();
+        $studentIds = $rawStudents->pluck('id')->all();
+        if (!empty($studentIds) && Schema::hasTable('monitoring_sessions')) {
+            // Start of today in Asia/Manila converted to UTC to match stored timestamps
+            $dayStart = now('Asia/Manila')->startOfDay()->utc();
+            $hasDeviceInfo = Schema::hasColumn('monitoring_sessions', 'device_info');
+            $hasComputerName = Schema::hasColumn('monitoring_sessions', 'computer_name');
+
+            $selectCols = ['student_user_id', 'session_start', 'is_active'];
+            if ($hasDeviceInfo) {
+                $selectCols[] = 'device_info';
+            }
+            if ($hasComputerName) {
+                $selectCols[] = 'computer_name';
+            }
+
+            $rows = DB::table('monitoring_sessions')
+                ->whereIn('student_user_id', $studentIds)
+                ->where(function ($q) use ($dayStart) {
+                    $q->where('session_start', '>=', $dayStart)
+                        ->orWhere('session_end', '>=', $dayStart)
+                        ->orWhere(function ($active) {
+                            $active->where('is_active', true)
+                                ->where('updated_at', '>=', now()->subSeconds(90));
+                        });
+                })
+                ->orderByDesc('session_start')
+                ->select($selectCols)
+                ->get();
+
+            foreach ($rows as $sess) {
+                if ($todayPcSessions->has($sess->student_user_id)) {
+                    continue; // Keep only the latest session today per student
+                }
+                $deviceInfo = null;
+                if ($hasDeviceInfo && $sess->device_info !== null && $sess->device_info !== '') {
+                    $deviceInfo = is_string($sess->device_info)
+                        ? json_decode($sess->device_info, true)
+                        : (array) $sess->device_info;
+                }
+                $desktop = is_array($deviceInfo) && isset($deviceInfo['desktop']) && is_array($deviceInfo['desktop'])
+                    ? $deviceInfo['desktop']
+                    : [];
+                $pinReady = $desktop['monitoring_ready_at'] ?? null;
+                $timeInIso = is_string($pinReady) && $pinReady !== ''
+                    ? $pinReady
+                    : Carbon::parse($sess->session_start)->toIso8601String();
+
+                $todayPcSessions->put($sess->student_user_id, [
+                    'time_in' => $timeInIso,
+                    'computer_name' => $hasComputerName ? ($sess->computer_name ?? null) : null,
+                ]);
+            }
+        }
+
+        $enrolledStudents = $rawStudents->map(function ($row) use ($attendance, $todayPcSessions) {
                 $summary = $attendance->get($row->id);
                 $present = (int) ($summary->present ?? 0);
                 $late = (int) ($summary->late ?? 0);
                 $absent = (int) ($summary->absent ?? 0);
+                $pcSession = $todayPcSessions->get($row->id);
 
                 $row->attendance_summary = [
                     'present' => $present,
                     'late' => $late,
                     'absent' => $absent,
                 ];
+                $row->today_pc_login_at = $pcSession['time_in'] ?? null;
+                $row->today_pc_computer_name = $pcSession['computer_name'] ?? null;
                 return $row;
             });
 
@@ -206,6 +324,13 @@ class SubjectController extends Controller
         ]);
     }
 
+    /**
+     * Enroll a single student into a subject.
+     *
+     * HOW IT WORKS:
+     * Confirms subject access, validates `student_id` belongs to a user with role `'student'`,
+     * rejects duplicate active enrollments (422), and inserts an active row into `subject_enrollments`.
+     */
     public function enrollStudent(Request $request, int $subjectId)
     {
         $auth = $this->ensureTeacherOrAdmin();
@@ -255,6 +380,15 @@ class SubjectController extends Controller
         return response()->json(['ok' => true, 'message' => 'Student enrolled successfully']);
     }
 
+    /**
+     * Bulk-enroll multiple students into a subject in a single batch insert.
+     *
+     * HOW IT WORKS:
+     * 1. Verifies subject access and validates `student_ids` is a non-empty array of user IDs.
+     * 2. Confirms every submitted ID has role `'student'` (rejects the batch with 422 if any are invalid).
+     * 3. Diffs against existing active enrollments to skip already-enrolled students, inserts
+     *    only the remaining records in bulk, and returns `enrolled_count` and `skipped_count`.
+     */
     public function enrollAllStudents(Request $request, int $subjectId)
     {
         $auth = $this->ensureTeacherOrAdmin();
@@ -330,6 +464,13 @@ class SubjectController extends Controller
         ]);
     }
 
+    /**
+     * Remove a student's enrollment from a subject.
+     *
+     * HOW IT WORKS:
+     * Verifies subject access and deletes the matching row from `subject_enrollments`
+     * (returns 404 if the student was not enrolled).
+     */
     public function unenrollStudent(Request $request, int $subjectId, int $studentId)
     {
         $auth = $this->ensureTeacherOrAdmin();
@@ -358,6 +499,15 @@ class SubjectController extends Controller
         return response()->json(['ok' => true, 'message' => 'Student unenrolled successfully']);
     }
 
+    /**
+     * Manually record or override today's attendance status for an enrolled student.
+     *
+     * HOW IT WORKS:
+     * 1. Verifies subject access, validates status (`present`, `late`, `absent`) and optional `reason`,
+     *    and confirms active enrollment.
+     * 2. Performs a daily upsert on `attendance_logs` keyed by `(subject_id, student_id, today)`:
+     *    updates existing logs or inserts a new one with `source = 'manual'` and `marked_by_user_id`.
+     */
     public function recordAttendance(Request $request, int $subjectId)
     {
         $auth = $this->ensureTeacherOrAdmin();
@@ -431,6 +581,14 @@ class SubjectController extends Controller
         ]);
     }
 
+    /**
+     * Edit an existing historical attendance record by ID.
+     *
+     * HOW IT WORKS:
+     * Confirms subject access, active enrollment, and that `$recordId` belongs to the given
+     * `(subjectId, studentId)` pair; updates the record's status, optional `mark_reason`,
+     * sets `source = 'manual'`, and records the modifying user in `marked_by_user_id`.
+     */
     public function updateAttendanceRecord(Request $request, int $subjectId, int $studentId, int $recordId)
     {
         $auth = $this->ensureTeacherOrAdmin();
@@ -489,6 +647,13 @@ class SubjectController extends Controller
         ]);
     }
 
+    /**
+     * Retrieve the full attendance log history for an enrolled student in a specific subject.
+     *
+     * HOW IT WORKS:
+     * Validates subject ownership and active enrollment, fetches all `attendance_logs` for the
+     * student ordered newest first, and formats dates/timestamps for the teacher UI.
+     */
     public function getStudentAttendanceHistory(Request $request, int $subjectId, int $studentId)
     {
         $auth = $this->ensureTeacherOrAdmin();
@@ -540,6 +705,16 @@ class SubjectController extends Controller
         ]);
     }
 
+    /**
+     * Replace all weekly class schedule slots for a subject atomically.
+     *
+     * HOW IT WORKS:
+     * 1. Verifies subject access and ensures `subject_schedules` table exists (503 if unmigrated).
+     * 2. Validates each schedule slot's `day_of_week` (0–6), `start_time`/`end_time` (`H:i`),
+     *    `late_grace_minutes` (0–120, default 15), and checks `end_time > start_time`.
+     * 3. Inside a DB transaction, deletes existing schedules for the subject and bulk-inserts
+     *    the new slots (appending `:00` seconds for SQL TIME columns), then returns active slots.
+     */
     public function upsertSchedules(Request $request, int $subjectId)
     {
         $auth = $this->ensureTeacherOrAdmin();
@@ -597,6 +772,13 @@ class SubjectController extends Controller
         ]);
     }
 
+    /**
+     * Delete a subject by ID.
+     *
+     * HOW IT WORKS:
+     * Verifies the caller is a teacher or admin and deletes the record from `subjects`
+     * (returns 404 if no row was affected).
+     */
     public function destroy(int $id)
     {
         $this->ensureTeacherOrAdmin();

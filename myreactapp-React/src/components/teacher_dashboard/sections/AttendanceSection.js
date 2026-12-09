@@ -1,5 +1,28 @@
+/**
+ * components/teacher_dashboard/sections/AttendanceSection.js
+ * ----------------------------------------------------------
+ * Dedicated daily attendance workspace for professors inside `TeacherDashboard`.
+ *
+ * Role in the system:
+ * - Lets teachers choose one of their assigned subjects, see which enrolled students are
+ *   currently "Active in lab" along with what time they logged into a lab PC, view aggregate
+ *   Present/Late/Absent counters, mark attendance, and open each student's attendance history.
+ */
 import React, { useMemo, useState } from 'react';
 
+// Format an ISO timestamp into a clean local clock time (e.g., 9:05 AM)
+function formatPcLoginTime(iso) {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
+/**
+ * AttendanceSection component.
+ * Props are supplied by `TeacherDashboard` (subjects, enrolled roster, live presence callbacks,
+ * and `onMarkAttendance` / `onOpenHistory` handlers).
+ */
 export default function AttendanceSection({
   subjects,
   loadingSubjects,
@@ -12,7 +35,6 @@ export default function AttendanceSection({
   isStudentOnline,
   getOnlineStudentInfo,
 }) {
-  const [reasonByStudent, setReasonByStudent] = useState({});
   const [savingStudentId, setSavingStudentId] = useState(null);
   const [statusMessage, setStatusMessage] = useState('');
 
@@ -22,6 +44,10 @@ export default function AttendanceSection({
   const onlineInfoFor = (studentId) =>
     typeof getOnlineStudentInfo === 'function' ? getOnlineStudentInfo(studentId) : null;
 
+  /**
+   * Sorts enrolled students so students currently online in the lab appear at the top,
+   * then alphabetically by full name within each group.
+   */
   const sortedStudents = useMemo(() => {
     const list = [...(enrolledStudents || [])];
     list.sort((a, b) => {
@@ -33,11 +59,13 @@ export default function AttendanceSection({
     return list;
   }, [enrolledStudents, isStudentOnline]);
 
+  /** Counts how many students enrolled in the selected subject are currently active in the lab. */
   const onlineInClassCount = useMemo(
     () => (enrolledStudents || []).filter((s) => checkOnline(s.id)).length,
     [enrolledStudents, isStudentOnline]
   );
 
+  /** Sums historical Present, Late, and Absent counts across all enrolled students in the selected subject. */
   const attendanceCounts = useMemo(() => {
     const base = { present: 0, late: 0, absent: 0 };
     (enrolledStudents || []).forEach((student) => {
@@ -49,16 +77,15 @@ export default function AttendanceSection({
     return base;
   }, [enrolledStudents]);
 
+  /** Submits an attendance status (`present`, `late`, `absent`) for `studentId`. */
   const handleMark = async (studentId, status) => {
     setSavingStudentId(studentId);
     setStatusMessage('');
-    const reason = (reasonByStudent[studentId] || '').trim() || null;
-    const result = await onMarkAttendance(studentId, status, reason);
+    const result = await onMarkAttendance(studentId, status, null);
     if (!result?.ok) {
       setStatusMessage(result?.error || 'Failed to update attendance');
     } else {
       setStatusMessage('Attendance updated.');
-      setReasonByStudent((prev) => ({ ...prev, [studentId]: '' }));
     }
     setSavingStudentId(null);
   };
@@ -147,7 +174,7 @@ export default function AttendanceSection({
                 Email
               </th>
               <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-700 dark:text-slate-300">
-                Quick Note
+                PC Login Time
               </th>
               <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-slate-700 dark:text-slate-300">
                 Actions
@@ -177,6 +204,13 @@ export default function AttendanceSection({
               sortedStudents.map((student) => {
                 const online = checkOnline(student.id);
                 const onlineMeta = onlineInfoFor(student.id);
+                // Prefer live session login time when active in lab, otherwise show today's latest PC login
+                const liveLoginIso =
+                  onlineMeta?.desktop_telemetry?.monitoring_ready_at ||
+                  onlineMeta?.monitoring_session_start ||
+                  null;
+                const pcLoginIso = online ? (liveLoginIso || student.today_pc_login_at) : student.today_pc_login_at;
+                const pcLoginLabel = formatPcLoginTime(pcLoginIso);
                 return (
                   <tr
                     key={student.id}
@@ -209,15 +243,28 @@ export default function AttendanceSection({
                     </td>
                     <td className="px-4 py-3 text-sm text-slate-700 dark:text-slate-200">{student.email || '-'}</td>
                     <td className="px-4 py-3">
-                      <input
-                        type="text"
-                        value={reasonByStudent[student.id] || ''}
-                        onChange={(e) =>
-                          setReasonByStudent((prev) => ({ ...prev, [student.id]: e.target.value }))
-                        }
-                        placeholder="Optional note"
-                        className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-100"
-                      />
+                      {pcLoginLabel ? (
+                        <div className="flex flex-col gap-0.5">
+                          <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-800 dark:text-slate-100">
+                            <svg className="h-3.5 w-3.5 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                strokeWidth={2}
+                                d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
+                              />
+                            </svg>
+                            {pcLoginLabel}
+                          </span>
+                          {!online && (
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                              Earlier today{student.today_pc_computer_name ? ` · ${student.today_pc_computer_name}` : ''}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-xs font-medium text-slate-400 dark:text-slate-500">Not logged in</span>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap gap-2">
